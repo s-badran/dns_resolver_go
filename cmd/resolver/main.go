@@ -1,6 +1,10 @@
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
 
 type Record struct {
 	Name  string
@@ -13,36 +17,31 @@ type Zone struct {
 	records map[string]*Record
 }
 
-// TODO: formatRecord(r *Record) string
-//       Return one record as a single line: name (with trailing dot),
-//       TTL, the class IN, type, and value, padded into aligned columns.
-func formatRecord(r *Record) string{
-	return fmt.Sprintf("%-24s %-6d IN  %-6s %s\n", r.Name + ".", r.TTL, r.Type, r.Value)
+func formatRecord(r *Record) string {
+	name := r.Name
+	if !strings.HasSuffix(name, ".") {
+		name += "."
+	}
+	return fmt.Sprintf("%-24s %-6d IN  %-6s %s\n", name, r.TTL, r.Type, r.Value)
 }
 
-// TODO: resolve(zone *Zone, names []string) (string, error)
-//       1. Validate zone with ValidateAll(), return first error if any
-//       2. Build output starting with ";; ANSWER SECTION:\n"
-//       3. Look up each name, return NXDOMAIN error if not found
-//       4. Append formatted records and summary line
-func resolve(zone *Zone, names []string) (string, error){
-	errors:= zone.ValidateAll()
-	if len(errors) > 0 {
-		return "", errors[0]
+func resolve(zone *Zone, names []string) (string, error) {
+	validationErrors := zone.ValidateAll()
+	if len(validationErrors) > 0 {
+		return "", validationErrors[0]
 	}
-	var output string = ";; ANSWER SECTION:\n"
-	for _, name := range(names){
+	var output strings.Builder
+	output.WriteString(";; ANSWER SECTION:\n")
+	for _, name := range names {
 		record, ok := zone.records[name]
 		if !ok {
 			return "", fmt.Errorf("NXDOMAIN: %s", name)
 		}
-		output = output + formatRecord(record)
+		output.WriteString(formatRecord(record))
 	}
 
-	lastLine := fmt.Sprintf("\n;; RECORDS: %d\n;; STATUS: NOERROR\n", len(names))
-	output = output + lastLine
-
-	return output, nil
+	fmt.Fprintf(&output, "\n;; RECORDS: %d\n;; STATUS: NOERROR\n", len(names))
+	return output.String(), nil
 }
 
 func NewZone() *Zone {
@@ -86,6 +85,23 @@ type Cache struct {
 	now     func() int
 }
 
+func (c *Cache) expired(entry *CacheEntry, now int) bool {
+	if entry == nil || entry.Record == nil || entry.Record.TTL <= 0 {
+		return true
+	}
+	if now < entry.AddedAt {
+		return false
+	}
+
+	maxInt := int(^uint(0) >> 1) // Maximum value for int
+	// If the expiration timestamp cannot be represented safely, treat the record as still valid
+	if entry.AddedAt > maxInt-entry.Record.TTL {
+		return false
+	}
+	//if current time is beyond the expiration time (TTL time from AddedAt), the record is expired
+	return now >= entry.AddedAt+entry.Record.TTL
+}
+
 func NewCache(now func() int) *Cache {
 	return &Cache{
 		entries: make(map[string]*CacheEntry),
@@ -105,7 +121,8 @@ func (c *Cache) Lookup(name string) (*Record, bool) {
 	if !ok {
 		return nil, false
 	}
-	if c.now() >= entry.AddedAt+entry.Record.TTL {
+	if c.expired(entry, c.now()) {
+		delete(c.entries, name)
 		return nil, false
 	}
 	return entry.Record, true
@@ -116,7 +133,16 @@ func (c *Cache) Evict(name string) {
 }
 
 func (c *Cache) Count() int {
-	return len(c.entries)
+	now := c.now()
+	count := 0
+	for name, entry := range c.entries {
+		if c.expired(entry, now) {
+			delete(c.entries, name)
+			continue
+		}
+		count++
+	}
+	return count
 }
 
 func validateRecord(r *Record) error {
@@ -160,14 +186,26 @@ func detectCycle(zone *Zone, name string) bool {
 }
 
 func (z *Zone) ValidateAll() []error {
+	if z == nil {
+		return []error{fmt.Errorf("nil zone")}
+	}
+
+	names := make([]string, 0, len(z.records))
+	for name := range z.records {
+		names = append(names, name)
+	}
+	sort.Strings(names) // Sort names for consistent error reporting, same as slices.sort()
+
 	var errs []error
-	for _, r := range z.records {
+	for _, name := range names {
+		r := z.records[name]
 		if err := validateRecord(r); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	for _, r := range z.records {
-		if r.Type == "CNAME" && detectCycle(z, r.Name) {
+	for _, name := range names {
+		r := z.records[name]
+		if r != nil && r.Type == "CNAME" && detectCycle(z, r.Name) {
 			errs = append(errs, fmt.Errorf("CNAME cycle detected: %s", r.Name))
 		}
 	}
@@ -181,32 +219,32 @@ type Transfer struct {
 }
 
 func (dst *Zone) TransferFrom(src *Zone, names []string) (*Transfer, error) {
-	var added []string
+	if dst == nil {
+		return nil, fmt.Errorf("nil destination zone")
+	}
+	if src == nil {
+		return nil, fmt.Errorf("nil source zone")
+	}
+
+	pending := make(map[string]*Record, len(names))
+	records := make([]Record, 0, len(names))
 
 	for _, name := range names {
 		record, ok := src.GetRecord(name)
 		if !ok {
-			for _, a := range added {
-				dst.RemoveRecord(a)
-			}
 			return nil, fmt.Errorf("record not found: %s", name)
 		}
 
 		if err := validateRecord(record); err != nil {
-			for _, a := range added {
-				dst.RemoveRecord(a)
-			}
 			return nil, fmt.Errorf("invalid record %s: %w", name, err)
 		}
 
-		dst.AddRecord(record)
-		added = append(added, name)
+		pending[name] = record
+		records = append(records, *record)
 	}
 
-	records := make([]Record, 0, len(added))
-	for _, name := range added {
-		r, _ := dst.GetRecord(name)
-		records = append(records, *r)
+	for _, name := range names {
+		dst.AddRecord(pending[name])
 	}
 
 	return &Transfer{

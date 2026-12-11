@@ -4,34 +4,60 @@
 
 The initial version is a useful beginner-level in-memory DNS exercise: it has
 records, a zone, a TTL cache, validation, CNAME cycle detection, resolution,
-and a transfer operation. The code shows good early instincts, including small
+and a transfer operation. It shows good early instincts, including small
 methods, returning errors, and injecting a clock into the cache.
 
-It is a prototype rather than a DNS service today. The implementation and demo
-are all in one file, there is no module or test suite, and several edge cases
-need clearer behavior. For example, names are treated as case-sensitive map
-keys, formatting always adds a trailing dot, expired cache entries still count
-until replaced, and a failed transfer can remove an existing destination
-record. Validation also does not check type-specific values or missing CNAME
-targets.
+Level 1 has since added focused tests and fixed the most immediate correctness
+issues. This remains a prototype rather than a DNS service: the implementation
+and demo are in one file, names are still case-sensitive map keys, and
+validation does not check type-specific values or missing CNAME targets.
 
 The goal is to improve this in deliberate, reviewable steps—not to turn it
 into an expert-grade or production system all at once.
 
+## Running the program and tests
+
+Open a terminal in the project folder (the folder containing this README), then
+run:
+
+```sh
+# Run all tests
+GO111MODULE=off go test ./cmd/resolver
+
+# Run tests with Go's race detector
+GO111MODULE=off go test -race ./cmd/resolver
+
+# Run static checks
+GO111MODULE=off go vet ./cmd/resolver
+
+# Run the example resolver
+go run ./cmd/resolver/main.go
+```
+
+`GO111MODULE=off` is needed for the test and vet commands because this project
+does not have a `go.mod` file yet. The tests are in
+[`cmd/resolver/main_test.go`](cmd/resolver/main_test.go). To run one test, add
+`-run` followed by its test name, for example:
+
+```sh
+GO111MODULE=off go test ./cmd/resolver -run TestCacheLookupEvictsExpiredEntry
+```
+
 ## Improvement roadmap
 
-Each level is a proposed, separately reviewable milestone. Work on a level
-will begin only after approval.
+Levels 2–4 are proposed, separately reviewable milestones; work on each will
+begin only after approval.
 
-### Level 1 — Make the existing behavior dependable
+### Level 1 — Make the existing behavior dependable (completed)
 
-- Add focused Go tests for the current zone, validation, resolution, cache,
+- Added focused Go tests for the current zone, validation, resolution, cache,
   CNAME-cycle, and transfer behavior.
-- Fix correctness issues exposed by those tests, including transfer rollback
-  preserving pre-existing destination records and cache expiration/count
-  semantics.
-- Make formatting and error behavior consistent and deterministic where
-  callers or tests depend on it.
+- Fixed transfer failures so they leave the destination unchanged, made cache
+  lookups and counts remove expired entries, and guarded expiration arithmetic
+  against integer overflow.
+- Made record formatting avoid duplicate trailing dots and validation errors
+  deterministic; added explicit errors for nil zones in validation,
+  resolution, and transfers.
 
 **Lessons:** table-driven tests, testing edge cases, Go formatting and error
 handling, and fixing behavior before adding features.
@@ -73,5 +99,5 @@ integration testing, and making support boundaries explicit.
 
 ## Working agreement
 
-The initial implementation is committed as the baseline. No roadmap level has
-been started; wait for explicit approval before implementing one.
+The initial implementation is committed as the baseline. Level 1 is complete;
+wait for explicit approval before implementing Levels 2–4.
